@@ -1,0 +1,114 @@
+#include <Wire.h>
+#include <Adafruit_SHT4x.h>
+
+// --- Configuration Thresholds ---
+const float MAX_TEMP_CELSIUS  = 45.0; // Trigger critical fault if temp exceeds this
+const float ALERT_TEMP_CELSIUS = 31.0; // Trigger warning alert if temp exceeds this 
+const unsigned int MAX_RPM     = 700;  // Maximum allowed RPM value 👈 NEW
+const unsigned int MIN_RPM     = 30;   // Trigger fault if RPM drops below this (Adjusted for max 100)
+const unsigned long INTERVAL   = 2000; // Read sensors every 2 seconds (ms)
+
+// --- Pin Definitions ---
+const int HALL_PIN = 2; // Interrupt pin for Hall Effect
+const int LED_PIN  = 13; // Built-in LED used as fault indicator
+
+// --- Variables ---
+volatile unsigned int pulseCount = 0;
+unsigned long prevMillis = 0;
+float rpm = 0.0;
+
+Adafruit_SHT4x sht40 = Adafruit_SHT4x();
+
+// Interrupt Service Routine (ISR) called every time the magnet passes the sensor
+void rpmISR() {
+  pulseCount++;
+}
+
+void setup() {
+  Serial.begin(9600);
+  while (!Serial) delay(10); // Wait for serial monitor
+  
+  Serial.println("--- Fan Fault & Temperature Alert System ---");
+
+  // Initialize SHT40
+  if (!sht40.begin()) {
+    Serial.println("Error: Could not find SHT40 sensor! Check wiring.");
+    while (1) delay(1);
+  }
+  
+  // Set SHT40 precision and heater options
+  sht40.setPrecision(SHT4X_HIGH_PRECISION);
+  sht40.setHeater(SHT4X_NO_HEATER);
+
+  // Initialize Hall Effect Sensor Pin with internal pull-up
+  pinMode(HALL_PIN, INPUT_PULLUP);
+  // Attach interrupt on falling edge (magnet passing by)
+  attachInterrupt(digitalPinToInterrupt(HALL_PIN), rpmISR, FALLING);
+
+  // Initialize Fault LED
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW); // Turn off initially
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // Run the check at the specified interval
+  if (currentMillis - prevMillis >= INTERVAL) {
+    
+    // 1. Calculate RPM (Using an atomic block to prevent missing pulses)
+    noInterrupts();
+    unsigned int localPulseCount = pulseCount;
+    pulseCount = 0; 
+    interrupts();
+    
+    // Formula: (pulses / time_in_seconds) * 60 seconds
+    float rawRpm = (localPulseCount / (INTERVAL / 1000.0)) * 60.0;
+    
+    // Constrain the RPM value between 0 and 100 👈 NEW
+    rpm = constrain(rawRpm, 0.0, (float)MAX_RPM);
+
+    // 2. Read SHT40 Temperature and Humidity
+    sensors_event_t humidity, temp;
+    sht40.getEvent(&humidity, &temp);
+
+    // 3. Print values to Serial Monitor
+    Serial.print("RPM: ");     Serial.print(rpm);
+    Serial.print(" | Temp: "); Serial.print(temp.temperature); Serial.print(" °C");
+    Serial.print(" | Hum: ");  Serial.print(humidity.relative_humidity); Serial.println(" %");
+
+    // 4. Fault and Alert Detection Logic
+    bool faultDetected = false;
+    bool alertDetected = false; 
+
+    // Check if fan is failing or completely stopped
+    if (rpm < MIN_RPM) {
+      Serial.println("⚠️ FAULT: Low RPM detected! (Possible mechanical blockage/bearing failure)");
+      faultDetected = true;
+    }
+
+    // Check if temperature limits are breached
+    if (temp.temperature > MAX_TEMP_CELSIUS) {
+      Serial.println("❌ CRITICAL FAULT: Maximum Temperature exceeded!");
+      faultDetected = true;
+    } 
+    // Check if temperature is elevated above warning threshold but not yet critical
+    else if (temp.temperature > ALERT_TEMP_CELSIUS) { 
+      Serial.println("⚠️ WARNING: Temperature is high! (> 32°C)");
+      alertDetected = true;
+    }
+
+    // 5. Visual Alert Action
+    if (faultDetected) {
+      digitalWrite(LED_PIN, HIGH); // Solid ON during a critical fault
+    } else if (alertDetected) {
+      digitalWrite(LED_PIN, LOW); 
+    } else {
+      digitalWrite(LED_PIN, LOW);  // All good!
+      Serial.println("Status: Fan operating normally.");
+    }
+
+    Serial.println("----------------------------------------------");
+    prevMillis = currentMillis;
+  }
+}
